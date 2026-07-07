@@ -10,6 +10,14 @@ Watch your configured entities, trigger notifications on state changes, swipe to
 
 ---
 
+## What's New in v2.2.0
+
+- **Multi-tab / multi-card sync** — cards that share a `card_id` (including the same dashboard open in two browser tabs) now stay in sync: dismiss, mute, or clear in one and the others update live, instead of one silently overwriting the other.
+- **Desktop & keyboard access** — click a notification (or focus it and press Enter/Space) to expand its details and mute controls; previously this needed a touch long-press. Notification rows are now keyboard-focusable with an `aria-live` region for screen readers.
+- **Unmute & per-entity Enabled** — the detail view shows mute status with an Unmute button, and the visual editor exposes the per-entity `enabled` toggle.
+- **Correctness fixes** — the `for:` modifier now completes reliably for `above`/`below`/`unavailable` triggers; muted and already-dismissed entities no longer re-notify on reload; swipe-dismiss no longer leaves styling on adjacent notifications; per-entity `expiry_minutes: 0` now inherits the global setting.
+- **Faster on large installs** — the card only re-renders when a *configured* entity changes, rather than on every state change in Home Assistant.
+
 ## What's New in v2.1.0
 
 - **`for:` trigger modifier** — require an entity to remain in the triggered state for a specified duration before a notification is created. If the state reverts before the timer expires, no notification fires. Works with all trigger types except `any`. Supports `HH:MM:SS`, shorthand (`30s`, `10m`, `2h`, `1d`, `1w`), or plain seconds.
@@ -217,7 +225,7 @@ Each entry in the `entities` list configures a watcher for one entity:
 | `message` | string | `{name}: {state}` | Message template. See [Message Variables](#message-variables) |
 | `icon` | string | *(auto)* | Override the notification icon (e.g., `mdi:fire`). Defaults to the entity's icon or a severity-appropriate icon |
 | `name` | string | *(friendly name)* | Override the entity's friendly name in message templates |
-| `expiry_minutes` | number | *(global)* | Per-entity auto-expiry in minutes. Overrides the card-level `expiry_minutes`. `0` = no expiry |
+| `expiry_minutes` | number | *(global)* | Per-entity auto-expiry in minutes. A positive value overrides the card-level `expiry_minutes`; `0` or blank inherits the global setting |
 | `enabled` | boolean | `true` | Set to `false` to temporarily disable this watcher without removing it |
 
 ### Trigger Types
@@ -528,22 +536,23 @@ entities:
 ### On Desktop
 - **Hover** over a notification to reveal the ✕ dismiss button
 - **Click ✕** to dismiss
+- **Click a notification** (or focus it and press **Enter**/**Space**) to expand the detail view
 - **Click "Clear all"** in the header to dismiss everything
 - **Click "Show more"** to expand the full list
 
 ### On Mobile / Touch
 - **Swipe left or right** on a notification to dismiss it
-- **Long-press** (hold ~500ms) on a notification to expand the detail view showing:
+- **Tap** a notification, or **long-press** (hold ~500ms), to expand the detail view showing:
   - Entity ID
   - Current and previous state
   - Live current state from HA
   - Key entity attributes
   - Trigger timestamp
-  - **Mute 1h** / **Mute 24h** buttons
+  - **Mute** / **Unmute** buttons
 - **Tap ✕** to dismiss (always visible on touch devices)
 
 ### Muting
-When you long-press a notification, you can mute that entity for 1 hour or 24 hours. During the mute period, that entity's state changes won't generate new notifications. The mute is stored in localStorage and survives page refreshes.
+Expand a notification (tap/click, or long-press on touch) to mute that entity for 1 hour or 24 hours. While muted, that entity won't generate new notifications — including on page reload — and the detail view shows an **Unmute** button to clear the mute early. Mutes are stored in localStorage and survive page refreshes.
 
 ---
 
@@ -554,6 +563,10 @@ Notifications are stored in your browser's `localStorage`, scoped by the `card_i
 - **Notifications survive page refreshes** and browser restarts
 - **Different browsers/devices** have independent notification lists
 - **Multiple cards** with different `card_id` values maintain separate storage
+- **Cards that share a `card_id`** — including the same dashboard open in two
+  browser tabs — stay in sync automatically: dismiss, mute, or clear in one and
+  the others update live (via `BroadcastChannel`), instead of one silently
+  overwriting the other
 - **Storage is automatically trimmed** to `max_stored` (default 100) notifications
 
 To clear all stored data for a card, open your browser's developer console and run:
@@ -561,6 +574,7 @@ To clear all stored data for a card, open your browser's developer console and r
 localStorage.removeItem("ha-notification-card-YOUR_CARD_ID");
 localStorage.removeItem("ha-notification-card-YOUR_CARD_ID-dismissed");
 localStorage.removeItem("ha-notification-card-YOUR_CARD_ID-muted");
+localStorage.removeItem("ha-notification-card-YOUR_CARD_ID-acked");
 ```
 
 ---

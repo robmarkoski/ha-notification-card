@@ -24,7 +24,7 @@ Configure entity watchers with triggers (state changes, thresholds, unavailabili
 ## Example
 
 ```yaml
-type: custom:ha-notification-card
+type: custom:notification-card
 title: Notifications
 visible_count: 4
 expiry_minutes: 1440
