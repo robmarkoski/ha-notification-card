@@ -64,6 +64,12 @@ describe("parseDuration", () => {
     expect(parseDuration(0)).toBe(0);
     expect(parseDuration(-5)).toBe(0);
   });
+
+  it("rejects partial numbers and non-finite durations", () => {
+    for (const invalid of ["5minutes", "10s!", "1:2:3:4", Infinity, "Infinity"]) {
+      expect(parseDuration(invalid)).toBe(0);
+    }
+  });
 });
 
 describe("severity helpers", () => {
@@ -108,6 +114,11 @@ describe("isInTriggeredState", () => {
     expect(isInTriggeredState({ trigger: "below", threshold: 5 }, "3")).toBe(true);
     expect(isInTriggeredState({ trigger: "above", threshold: 25 }, "NaNish")).toBe(false);
     expect(isInTriggeredState({ trigger: "above", threshold: null }, "26")).toBe(false);
+  });
+
+  it("does not interpret blank readings as zero", () => {
+    expect(isInTriggeredState({ trigger: "below", threshold: 5 }, " ")).toBe(false);
+    expect(isInTriggeredState({ trigger: "below", threshold: 5 }, "0")).toBe(true);
   });
 });
 

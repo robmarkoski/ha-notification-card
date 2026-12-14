@@ -1,5 +1,23 @@
 # Changelog
 
+## v2.3.0
+
+### Added
+- Added `keep_on_change` as a card setting with a per-watcher override in YAML and the visual editor. The default retains alerts after recovery.
+- Component tests using real Lit elements in jsdom. Build and release workflows now run the tests and check the committed bundle.
+
+### Fixed
+- Independent rules on a single entity, sustained threshold crossings, long delays, missing entities, reconfiguration and reconnection.
+- Deduplication of shared events, expiry acknowledgements, muted state, storage recovery and trimming of refreshed groups.
+- Keyboard activation of the separate details and dismiss buttons, cancelled gestures and unwanted changes to dashboard wrappers.
+
+### Changed
+- `any` only fires on a live transition. Grouping is per watcher.
+- Batched storage writes and broadcasts. Web Locks serialise writes where supported.
+- Dismissal removes the saved message and previous state. Rule acknowledgements and mutes remain in browser storage.
+- Removed arbitrary live attributes from the details view. The editor commits storage settings on change and validates numeric limits.
+- Updated development dependencies. CI uses Node 24.
+
 ## v2.2.0
 
 ### Added

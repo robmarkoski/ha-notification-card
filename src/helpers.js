@@ -12,7 +12,7 @@ export function uid() {
 export function interpolate(template, vars) {
   if (!template) return "";
   return template.replace(/\{(\w+)\}/g, (_, k) =>
-    vars[k] !== undefined ? vars[k] : `{${k}}`
+    Object.hasOwn(vars, k) && vars[k] !== undefined ? vars[k] : `{${k}}`
   );
 }
 
@@ -69,6 +69,11 @@ export function severityCSSVar(severity) {
  * Returns 0 if falsy/unparseable (meaning disabled).
  */
 export function parseDuration(val) {
+  const ms = durationMs(val);
+  return Number.isFinite(ms) && ms <= Number.MAX_SAFE_INTEGER ? ms : 0;
+}
+
+function durationMs(val) {
   if (val == null || val === "" || val === false) return 0;
   if (typeof val === "number") return val > 0 ? val * 1000 : 0;
 
@@ -110,7 +115,7 @@ export function parseDuration(val) {
   }
 
   // Plain number = seconds
-  const plain = parseFloat(str);
+  const plain = Number(str);
   if (!isNaN(plain) && plain > 0) return plain * 1000;
 
   return 0;
@@ -133,17 +138,12 @@ export function isInTriggeredState(cfg, current) {
     case "unavailable":
       return current === "unavailable" || current === "unknown";
     case "above":
-      return (
-        cfg.threshold != null &&
-        !isNaN(Number(current)) &&
-        Number(current) > cfg.threshold
-      );
-    case "below":
-      return (
-        cfg.threshold != null &&
-        !isNaN(Number(current)) &&
-        Number(current) < cfg.threshold
-      );
+    case "below": {
+      if (cfg.threshold == null || current == null || !String(current).trim()) return false;
+      const value = Number(current);
+      return Number.isFinite(value) && (cfg.trigger === "above"
+        ? value > cfg.threshold : value < cfg.threshold);
+    }
     default:
       return false;
   }
@@ -178,36 +178,21 @@ export function ackSuppresses(acked, currentState, lastChangedMs) {
  * Used for live state-change evaluation.
  */
 export function checkTrigger(cfg, current, prev) {
-  switch (cfg.trigger) {
-    case "any":
-      return true;
-    case "state":
-      return current === cfg.state && prev !== cfg.state;
-    case "on":
-      return current === "on" && prev !== "on";
-    case "off":
-      return current === "off" && prev !== "off";
-    case "unavailable":
-      return (
-        (current === "unavailable" || current === "unknown") &&
-        prev !== "unavailable" &&
-        prev !== "unknown"
-      );
-    case "above":
-      return (
-        cfg.threshold != null &&
-        !isNaN(Number(current)) &&
-        Number(current) > cfg.threshold &&
-        (isNaN(Number(prev)) || Number(prev) <= cfg.threshold)
-      );
-    case "below":
-      return (
-        cfg.threshold != null &&
-        !isNaN(Number(current)) &&
-        Number(current) < cfg.threshold &&
-        (isNaN(Number(prev)) || Number(prev) >= cfg.threshold)
-      );
-    default:
-      return false;
-  }
+  if (cfg.trigger === "any") return current !== prev;
+  return isInTriggeredState(cfg, current) && !isInTriggeredState(cfg, prev);
+}
+
+/** Stable across edits to display settings and reordering distinct watchers. */
+export function watcherKey(cfg, occurrences) {
+  const value = cfg.trigger === "state" ? cfg.state
+    : ["above", "below"].includes(cfg.trigger) ? cfg.threshold : null;
+  const base = JSON.stringify([cfg.entity, cfg.trigger, value, cfg._forMs, cfg.severity]);
+  const index = occurrences.get(base) || 0;
+  occurrences.set(base, index + 1);
+  return base + ":" + index;
+}
+
+export function positiveCount(value, fallback) {
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? n : fallback;
 }

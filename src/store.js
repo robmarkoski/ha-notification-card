@@ -13,6 +13,7 @@ export class NotificationStore {
   constructor(cardId) {
     this._key = `${STORAGE_KEY}-${cardId}`;
     this._syncName = `${STORAGE_KEY}-sync-${cardId}`;
+    this._fallback = new Map();
     this._channel = null;
     this._onRemoteChange = null;
   }
@@ -30,7 +31,11 @@ export class NotificationStore {
     if (this._channel || typeof BroadcastChannel === "undefined") return;
     try {
       this._channel = new BroadcastChannel(this._syncName);
-      this._channel.onmessage = () => {
+      this._channel.onmessage = ({ data }) => {
+        // A peer successfully persisted these slices after a local failure.
+        if (Array.isArray(data)) {
+          for (const suffix of data) this._fallback.delete(suffix);
+        }
         // A BroadcastChannel never delivers a sender its own messages, so this
         // only fires for *other* instances — no echo loop, and reloads never
         // write, so they never re-announce.
@@ -51,81 +56,92 @@ export class NotificationStore {
     }
   }
 
-  _announce() {
-    if (this._channel) {
+  // Serialize read-modify-write across tabs where Web Locks are available.
+  // On plain HTTP the same synchronous transaction still refreshes stale data.
+  update(change) {
+    let started = false;
+    const run = () => {
+      started = true;
+      this._batch = true;
       try {
-        this._channel.postMessage(1);
-      } catch {}
+        change();
+      } finally {
+        this._batch = false;
+        if (this._dirty?.size) this._announce();
+      }
+    };
+    // Access to locks can be denied even when the API is present.
+    const fallback = error => {
+      if (started) throw error;
+      return run();
+    };
+    try {
+      const locks = globalThis.navigator?.locks;
+      if (locks?.request) return locks.request(this._syncName, run).catch(fallback);
+    } catch (error) {
+      return fallback(error);
     }
+    run();
+  }
+
+  _announce() {
+    const slices = [...this._dirty];
+    this._dirty.clear();
+    try {
+      this._channel?.postMessage(slices);
+    } catch {}
+  }
+
+  _read(suffix) {
+    if (this._fallback.has(suffix)) return JSON.parse(this._fallback.get(suffix));
+    try {
+      return JSON.parse(localStorage.getItem(this._key + suffix));
+    } catch {
+      return null;
+    }
+  }
+
+  _map(suffix) {
+    const data = this._read(suffix);
+    return data && typeof data === "object" && !Array.isArray(data) ? data : {};
+  }
+
+  _write(suffix, data) {
+    try {
+      localStorage.setItem(this._key + suffix, JSON.stringify(data));
+    } catch {
+      // Keep this card usable even if storage is blocked or full.
+      this._fallback.set(suffix, JSON.stringify(data));
+      return false;
+    }
+    this._fallback.delete(suffix);
+    (this._dirty ??= new Set()).add(suffix);
+    if (!this._batch) this._announce();
+    return true;
   }
 
   load() {
-    try {
-      const raw = localStorage.getItem(this._key);
-      return raw ? JSON.parse(raw) : [];
-    } catch {
-      return [];
+    const data = this._read("");
+    return Array.isArray(data)
+      ? data.filter(n => typeof n?.id === "string")
+      : [];
+  }
+
+  save(notifications, dismissed = {}) {
+    if (!this._write("", notifications) && notifications.length > 1) {
+      // Only reclaim dismissed rows. Keep the full active list in memory
+      // if the browser still cannot persist it.
+      const active = notifications.filter(n => !dismissed[n.id]);
+      if (active.length < notifications.length && this._write("", active)) return active;
+      this._fallback.set("", JSON.stringify(notifications));
     }
+    return notifications;
   }
 
-  save(notifications) {
-    try {
-      localStorage.setItem(this._key, JSON.stringify(notifications));
-    } catch {
-      // quota exceeded — drop oldest and retry, but never let it throw
-      try {
-        const trimmed = notifications.slice(-50);
-        localStorage.setItem(this._key, JSON.stringify(trimmed));
-      } catch {}
-    }
-    this._announce();
-  }
-
-  loadDismissed() {
-    try {
-      const raw = localStorage.getItem(this._key + "-dismissed");
-      return raw ? JSON.parse(raw) : {};
-    } catch {
-      return {};
-    }
-  }
-
-  saveDismissed(dismissed) {
-    try {
-      localStorage.setItem(this._key + "-dismissed", JSON.stringify(dismissed));
-    } catch {}
-    this._announce();
-  }
-
-  loadMuted() {
-    try {
-      const raw = localStorage.getItem(this._key + "-muted");
-      return raw ? JSON.parse(raw) : {};
-    } catch {
-      return {};
-    }
-  }
-
-  saveMuted(muted) {
-    try {
-      localStorage.setItem(this._key + "-muted", JSON.stringify(muted));
-    } catch {}
-    this._announce();
-  }
-
-  loadAcked() {
-    try {
-      const raw = localStorage.getItem(this._key + "-acked");
-      return raw ? JSON.parse(raw) : {};
-    } catch {
-      return {};
-    }
-  }
-
-  saveAcked(acked) {
-    try {
-      localStorage.setItem(this._key + "-acked", JSON.stringify(acked));
-    } catch {}
-    this._announce();
-  }
+  loadDismissed() { return this._map("-dismissed"); }
+  saveDismissed(data) { this._write("-dismissed", data); }
+  loadMuted() { return this._map("-muted"); }
+  saveMuted(data) { this._write("-muted", data); }
+  loadAcked() { return this._map("-acked"); }
+  saveAcked(data) { this._write("-acked", data); }
 }

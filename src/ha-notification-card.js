@@ -14,7 +14,7 @@
  *  - Respects HA CSS theme variables
  *  - Notification grouping/stacking for repeated entity triggers
  *  - Mute/snooze per entity
- *  - Sound/vibration option on new notifications
+ *  - Vibration option on new notifications
  *  - "for:" duration modifier — entity must stay in triggered state for X time
  */
 
@@ -31,6 +31,8 @@ import {
   checkTrigger,
   entityLastChanged,
   ackSuppresses,
+  watcherKey,
+  positiveCount,
 } from "./helpers.js";
 import { NotificationStore } from "./store.js";
 
@@ -38,11 +40,12 @@ import { NotificationStore } from "./store.js";
 /*  Constants                                                          */
 /* ------------------------------------------------------------------ */
 
-const CARD_VERSION = "2.2.0";
+const CARD_VERSION = "2.3.0";
 const DEFAULT_VISIBLE = 4;
 const DEFAULT_EXPIRY_MINUTES = 0; // 0 = no auto-expiry
 const SWIPE_THRESHOLD = 80; // px
 const LONG_PRESS_MS = 500;
+const isBand = cfg => ["above", "below", "unavailable"].includes(cfg?.trigger);
 const SEVERITY_ORDER = ["critical", "error", "warning", "info", "success"];
 
 const TRIGGER_TYPES = [
@@ -75,7 +78,6 @@ class HaNotificationCard extends LitElement {
       _notifications: { type: Array, state: true },
       _expanded: { type: Boolean, state: true },
       _expandedId: { type: String, state: true },
-      _previousStates: { type: Object, state: true },
       _dismissed: { type: Object, state: true },
       _muted: { type: Object, state: true },
     };
@@ -86,18 +88,20 @@ class HaNotificationCard extends LitElement {
     this._notifications = [];
     this._expanded = false;
     this._expandedId = null;
-    this._previousStates = {};
+    this._previousStates = new Map();
+    this._watchers = new Map();
     this._dismissed = {};
     this._muted = {};
-    this._acked = {}; // entity -> last dismissed state (suppresses re-notify on reload)
+    this._acked = {}; // rule (legacy entity) -> last acknowledged state
+    this._animations = new Map();
     this._swipeState = {}; // plain field: gesture is applied via direct style writes, not templates
     this._ignoreNextClick = false;
     this._store = null;
     this._expiryTimer = null;
     this._longPressTimer = null;
     this._longPressFired = false;
-    this._initialized = false;
-    this._pendingForTimers = {}; // timerKey -> { timerId, entCfg, state }
+    this._pendingForTimers = new Map();
+    this._reconcile = true;
   }
 
   /* ----- Config ----- */
@@ -106,13 +110,13 @@ class HaNotificationCard extends LitElement {
     if (!config.entities || !Array.isArray(config.entities)) {
       throw new Error("You need to define entities");
     }
-    // Reconfiguring: drop any pending "for:" timers bound to the old config so
-    // they can't fire notifications under stale rules.
-    this._clearAllForTimers();
+    const occurrences = new Map();
+    const cardId = config.card_id || "default";
+    const changedId = cardId !== this._config?.card_id;
     this._config = {
       title: config.title || "Notifications",
-      card_id: config.card_id || "default",
-      visible_count: config.visible_count ?? DEFAULT_VISIBLE,
+      card_id: cardId,
+      visible_count: positiveCount(config.visible_count, DEFAULT_VISIBLE),
       expiry_minutes: config.expiry_minutes ?? DEFAULT_EXPIRY_MINUTES,
       hide_when_empty: config.hide_when_empty ?? false,
       show_empty: config.show_empty ?? true,
@@ -124,46 +128,61 @@ class HaNotificationCard extends LitElement {
       sort_by: config.sort_by || "newest", // newest | oldest | severity
       group_repeated: config.group_repeated ?? true,
       vibrate: config.vibrate ?? false,
-      max_stored: config.max_stored ?? 100,
+      max_stored: positiveCount(config.max_stored, 100),
       entities: config.entities.map((e) => {
-        let threshold = e.threshold != null ? Number(e.threshold) : null;
-        if (threshold != null && isNaN(threshold)) {
+        let threshold = String(e.threshold ?? "").trim() ? Number(e.threshold) : null;
+        if (threshold != null && !Number.isFinite(threshold)) {
           console.warn(
             `notification-card: entity "${e.entity}" has a non-numeric threshold "${e.threshold}" — above/below triggers will never fire.`
           );
           threshold = null;
         }
-        return {
+        const trigger = e.trigger || "any";
+        const cfg = {
           entity: e.entity,
           name: e.name || null,
-          trigger: e.trigger || "any",
-          state: e.state || null,
+          trigger,
+          state: e.state == null ? null : String(e.state),
           threshold,
           severity: e.severity || "info",
           message: e.message || null,
           icon: e.icon || null,
           expiry_minutes: e.expiry_minutes ?? null,
-          for: e.for || null,
-          _forMs: parseDuration(e.for),
+          keep_on_change: e.keep_on_change ?? config.keep_on_change ?? true,
+          _forMs: trigger === "any" ? 0 : parseDuration(e.for),
           enabled: e.enabled ?? true,
         };
+        cfg.key = watcherKey(cfg, occurrences);
+        return cfg;
       }),
     };
-    // Rebuild the store; if the card_id changed we must swap the sync channel.
-    if (this._store) this._store.disconnect();
-    this._store = new NotificationStore(this._config.card_id);
-    if (this.isConnected) {
-      this._store.connect(() => this._reloadFromStore());
+    this._watchers = new Map(this._config.entities
+      .filter(cfg => cfg.enabled && cfg.entity)
+      .map(cfg => [cfg.key, cfg]));
+    for (const key of this._previousStates.keys()) {
+      if (changedId || !this._watchers.has(key)) {
+        this._previousStates.delete(key);
+        this._cancelTimer(key);
+      }
     }
-    this._notifications = this._store.load();
-    this._dismissed = this._store.loadDismissed();
-    this._muted = this._store.loadMuted();
-    this._acked = this._store.loadAcked();
-    this._pruneDismissed();
+    this._reconcile = true;
+    if (changedId) {
+      this._cancelTouch();
+      this._cancelAnimations();
+      this._expandedId = null;
+      this._expanded = false;
+      this._store?.disconnect();
+      this._store = new NotificationStore(cardId);
+      if (this.isConnected) {
+        this._store.connect(() => this._withStore());
+        this._reloadFromStore();
+      }
+    }
   }
 
   getCardSize() {
-    const active = this._activeNotifications().length;
+    const active = this._notifications.reduce((count, n) =>
+      this._dismissed[n.id] ? count : count + 1, 0);
     const count = Math.min(
       active,
       this._config?.visible_count ?? DEFAULT_VISIBLE
@@ -195,14 +214,20 @@ class HaNotificationCard extends LitElement {
 
   connectedCallback() {
     super.connectedCallback();
+    this._reconcile = true;
+    this._reloadFromStore();
     this._startExpiryTimer();
-    this._store?.connect(() => this._reloadFromStore());
+    this._store?.connect(() => this._withStore());
   }
 
   disconnectedCallback() {
     super.disconnectedCallback();
     this._stopExpiryTimer();
-    this._clearAllForTimers();
+    for (const key of this._pendingForTimers.keys()) this._cancelTimer(key);
+    this._previousStates.clear();
+    this._cancelTouch();
+    this._cancelAnimations();
+    clearTimeout(this._clickTimer);
     this._store?.disconnect();
   }
 
@@ -214,16 +239,20 @@ class HaNotificationCard extends LitElement {
     if (!this._store) return;
     this._notifications = this._store.load();
     this._dismissed = this._store.loadDismissed();
+    this._legacyDismissals = Object.keys(this._dismissed).length > 0;
     this._muted = this._store.loadMuted();
     this._acked = this._store.loadAcked();
-    this.requestUpdate();
+    if (this._expandedId && (this._dismissed[this._expandedId] ||
+        !this._notifications.some(n => n.id === this._expandedId))) this._expandedId = null;
   }
 
-  _clearAllForTimers() {
-    for (const key of Object.keys(this._pendingForTimers)) {
-      clearTimeout(this._pendingForTimers[key].timerId);
-    }
-    this._pendingForTimers = {};
+  _withStore(change) {
+    const store = this._store;
+    return store.update(() => {
+      if (this._store !== store || !this.isConnected) return;
+      this._reloadFromStore();
+      change?.();
+    });
   }
 
   /**
@@ -240,7 +269,7 @@ class HaNotificationCard extends LitElement {
     const oldHass = changedProps.get("hass");
     if (!oldHass || !this.hass) return true;
     // hass changed — only re-render if a *configured* entity actually changed.
-    for (const entCfg of this._config.entities) {
+    for (const entCfg of this._watchers.values()) {
       if (oldHass.states[entCfg.entity] !== this.hass.states[entCfg.entity]) {
         return true;
       }
@@ -248,8 +277,8 @@ class HaNotificationCard extends LitElement {
     return false;
   }
 
-  updated(changedProps) {
-    if (changedProps.has("hass") && this.hass && this._config) {
+  willUpdate(changedProps) {
+    if (this.isConnected && this.hass && (this._reconcile || changedProps.has("hass"))) {
       this._evaluateEntities();
     }
   }
@@ -262,159 +291,160 @@ class HaNotificationCard extends LitElement {
   /* ----- Entity evaluation ----- */
 
   _evaluateEntities() {
-    if (!this.hass || !this._config) return;
+    const additions = [];
+    const resolved = new Set();
+    const initial = this._reconcile;
+    this._reconcile = false;
+    for (const cfg of this._watchers.values()) {
+      const { entity, key } = cfg;
+      const obj = this.hass.states[entity];
+      const prev = this._previousStates.get(key);
+      if (!obj) {
+        this._cancelTimer(key);
+        this._previousStates.delete(key);
+        continue;
+      }
 
-    for (const entCfg of this._config.entities) {
-      if (!entCfg.enabled) continue;
+      const current = obj.state;
+      this._previousStates.set(key, current);
+      if (!initial && current === prev) continue;
+      if (!isInTriggeredState(cfg, current)) {
+        this._cancelTimer(key);
+        if (!cfg.keep_on_change || (isBand(cfg) &&
+            (initial || this._acked[key] || isInTriggeredState(cfg, prev)))) resolved.add(key);
+        continue;
+      }
 
-      const stateObj = this.hass.states[entCfg.entity];
-      if (!stateObj) continue;
+      const first = prev === undefined;
+      if (first && cfg.trigger === "any") continue;
+      if (!first && !checkTrigger(cfg, current, prev)) continue;
+      const changed = entityLastChanged(obj);
+      // HA cannot reconstruct a threshold crossing before the last sample.
+      // Once observed live, keep the original deadline across in-band changes.
+      const elapsed = first && changed ? Math.max(0, Date.now() - changed) : 0;
+      const remaining = cfg._forMs - elapsed;
+      if (remaining > 0) {
+        this._scheduleTimer(key, prev, Date.now() + remaining, changed);
+      } else {
+        additions.push({ cfg, obj, prev, first });
+      }
+    }
+    if (additions.length || resolved.size || initial) {
+      this._applyChanges(additions, resolved);
+    }
+  }
 
-      const currentState = stateObj.state;
-      const prevState = this._previousStates[entCfg.entity];
-      // Always record the latest state — even while muted — so unmuting does
-      // not diff against a stale pre-mute value.
-      this._previousStates[entCfg.entity] = currentState;
+  _cancelTimer(key) {
+    clearTimeout(this._pendingForTimers.get(key));
+    this._pendingForTimers.delete(key);
+  }
 
-      // Respect mute (auto-clear expired mutes)
-      if (this._muted[entCfg.entity]) {
-        if (this._muted[entCfg.entity] > Date.now()) continue;
-        delete this._muted[entCfg.entity];
+  _scheduleTimer(key, prev, deadline, crossing) {
+    // Browsers use a signed 32-bit delay. Split longer durations into chunks.
+    const delay = Math.min(2147483647, Math.max(1, deadline - Date.now()));
+    const timer = setTimeout(() => {
+      this._pendingForTimers.delete(key);
+      const cfg = this._watchers.get(key);
+      if (!cfg || !this.isConnected) return;
+      if (Date.now() < deadline) {
+        this._scheduleTimer(key, prev, deadline, crossing);
+        return;
+      }
+      const obj = this.hass?.states[cfg.entity];
+      if (obj && isInTriggeredState(cfg, obj.state)) {
+        this._applyChanges([{ cfg, obj, prev, first: prev === undefined, delayed: true, crossing }]);
+      }
+    }, delay);
+    this._pendingForTimers.set(key, timer);
+  }
+
+  // Older rows lack a rule identifier. Only adopt unambiguous matches.
+  _migrateRows() {
+    let changed = false;
+    for (const row of this._notifications) {
+      if (row.rule) continue;
+      const matches = [...this._watchers.values()].filter(cfg =>
+        cfg.entity === row.entity && cfg.severity === row.severity &&
+        isInTriggeredState(cfg, row.state));
+      if (matches.length === 1) {
+        row.rule = matches[0].key;
+        const obj = this.hass?.states[row.entity];
+        if (obj?.state === row.state && (!row.timestamp || entityLastChanged(obj) <= row.timestamp)) {
+          row.lastChanged = entityLastChanged(obj);
+        }
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  // One transaction per HA update, even when dozens of rules fire together.
+  _applyChanges(additions, resolved = new Set()) {
+    this._withStore(() => {
+      let changed = this._migrateRows();
+      let buzz = false;
+      const dismissed = this._notifications.filter(n =>
+        !this._dismissed[n.id] && (this._expired(n) ||
+          (resolved.has(n.rule) && this._watchers.get(n.rule)?.keep_on_change === false)));
+      let ackChanged = this._acknowledge(dismissed);
+      // Readings can drift while a threshold remains true. Re-arm only
+      // after an observed recovery, including one seen on dashboard load.
+      for (const key of resolved) {
+        if (isBand(this._watchers.get(key)) && this._acked[key]) {
+          delete this._acked[key];
+          ackChanged = true;
+        }
+      }
+      if (ackChanged) this._store.saveAcked(this._acked);
+      if (Object.keys(this._dismissed).length) {
+        this._notifications = this._notifications.filter(n => !this._dismissed[n.id]);
+        changed = true;
+      }
+      const active = new Map(this._notifications.map(n => [n.rule, n]));
+      const replaced = new Set();
+
+      for (const { cfg: original, obj, prev, first, delayed, crossing } of additions) {
+        const cfg = this._watchers.get(original.key);
+        if (!cfg || this._isMuted(cfg.entity)) continue;
+        const lastChanged = entityLastChanged(obj);
+        const eventTime = crossing || lastChanged;
+        const ack = this._acked[cfg.key];
+        if (first && isBand(cfg) && ack?.inBand) continue;
+        if (eventTime && ack?.crossing === eventTime) continue;
+        if ((first || lastChanged) && ackSuppresses(ack, obj.state, lastChanged)) continue;
+        if (first && !ack && ackSuppresses(this._acked[cfg.entity], obj.state, lastChanged) &&
+            this._config.entities.filter(e => e.entity === cfg.entity).length === 1) continue;
+
+        const existing = active.get(cfg.key);
+        if (existing) {
+          if (eventTime && (existing.crossing || existing.lastChanged) === eventTime) continue;
+          if (first && (!existing.lastChanged || !lastChanged || isBand(cfg))) continue;
+        }
+
+        const n = this._buildNotification(cfg, obj, obj.state, prev ?? "unknown");
+        if (crossing) n.crossing = crossing;
+        if (existing && this._config.group_repeated) {
+          if (this._expandedId === existing.id) this._expandedId = n.id;
+          n.count = (existing.count || 1) + 1;
+          replaced.add(existing);
+        }
+        this._notifications.push(n);
+        changed = true;
+        buzz ||= !first || delayed;
+      }
+
+      if (replaced.size) this._notifications = this._notifications.filter(n => !replaced.has(n));
+      if (changed || this._notifications.length > this._config.max_stored) {
+        this._notifications = this._store.save(this._notifications.slice(-this._config.max_stored));
+      }
+      this._clearDismissals();
+      const expired = Object.keys(this._muted).filter(entity => !this._isMuted(entity));
+      if (expired.length) {
+        for (const entity of expired) delete this._muted[entity];
         this._store.saveMuted(this._muted);
       }
-
-      // Skip first evaluation (no previous state to compare)
-      if (!this._initialized) continue;
-      if (prevState === undefined) continue;
-      if (prevState === currentState) continue;
-
-      const forMs = entCfg._forMs || 0;
-      const timerKey = entCfg.entity + "|" + (entCfg.trigger || "any");
-
-      // --- "for:" duration handling ---
-      if (forMs > 0) {
-        // The timer must count continuously while the entity stays in the
-        // triggered condition; only cancel when it actually leaves. Using the
-        // edge-triggered check here would cancel on any in-band fluctuation.
-        if (!this._isInTriggeredState(entCfg, currentState)) {
-          if (this._pendingForTimers[timerKey]) {
-            clearTimeout(this._pendingForTimers[timerKey].timerId);
-            delete this._pendingForTimers[timerKey];
-          }
-          continue;
-        }
-        // In the triggered state — arm a timer on the entering edge only.
-        if (!this._pendingForTimers[timerKey]) {
-          this._pendingForTimers[timerKey] = {
-            timerId: setTimeout(() => {
-              this._fireForNotification(entCfg, timerKey);
-            }, forMs),
-            entCfg,
-            state: currentState,
-            prevState,
-            startedAt: Date.now(),
-          };
-        }
-        continue;
-      }
-
-      // No "for:" — edge-triggered immediate notification.
-      if (!this._checkTrigger(entCfg, currentState, prevState)) continue;
-
-      this._addNotification(
-        this._buildNotification(entCfg, stateObj, currentState, prevState)
-      );
-    }
-
-    if (!this._initialized) {
-      this._initialized = true;
-      this._checkInitialStates();
-    }
-  }
-
-  _checkInitialStates() {
-    if (!this.hass || !this._config) return;
-
-    for (const entCfg of this._config.entities) {
-      if (!entCfg.enabled) continue;
-
-      // Muted entities must not resurface on reload.
-      if (this._isMuted(entCfg.entity)) continue;
-
-      const stateObj = this.hass.states[entCfg.entity];
-      if (!stateObj) continue;
-
-      const currentState = stateObj.state;
-      if (!this._isInTriggeredState(entCfg, currentState)) continue;
-
-      const lastChanged = entityLastChanged(stateObj);
-
-      // Already acknowledged this exact state *and* it hasn't changed since —
-      // don't re-notify on reload. A later off->on cycle advances last_changed
-      // and so is treated as a fresh event.
-      if (ackSuppresses(this._acked[entCfg.entity], currentState, lastChanged))
-        continue;
-
-      // "for:" duration check on initial load — use HA's last_changed
-      const forMs = entCfg._forMs || 0;
-      if (forMs > 0) {
-        const elapsed = Date.now() - lastChanged;
-
-        if (elapsed < forMs) {
-          // Not long enough yet — start a timer for the remainder
-          const timerKey = entCfg.entity + "|" + (entCfg.trigger || "any");
-          const remaining = forMs - elapsed;
-          if (!this._pendingForTimers[timerKey]) {
-            this._pendingForTimers[timerKey] = {
-              timerId: setTimeout(() => {
-                this._fireForNotification(entCfg, timerKey);
-              }, remaining),
-              entCfg,
-              state: currentState,
-              prevState: "unknown",
-              startedAt: Date.now(),
-            };
-          }
-          continue;
-        }
-        // Else: already been in state long enough — fall through and notify
-      }
-
-      // Skip if this entity already has an active (undismissed) notification.
-      const activeForEntity = this._notifications.find(
-        (n) => n.entity === entCfg.entity && !this._dismissed[n.id]
-      );
-      if (activeForEntity) continue;
-
-      this._addNotification(
-        this._buildNotification(entCfg, stateObj, currentState, "unknown"),
-        { buzz: false }
-      );
-    }
-  }
-
-  /**
-   * Called when a "for:" timer expires. Verifies entity is still in the
-   * triggered state before creating the notification.
-   */
-  _fireForNotification(entCfg, timerKey) {
-    delete this._pendingForTimers[timerKey];
-    if (!this.hass || !this._config) return;
-
-    const stateObj = this.hass.states[entCfg.entity];
-    if (!stateObj) return;
-
-    const currentState = stateObj.state;
-
-    // Verify still in triggered state
-    if (!this._isInTriggeredState(entCfg, currentState)) return;
-
-    // Respect mute
-    if (this._isMuted(entCfg.entity)) return;
-
-    this._addNotification(
-      this._buildNotification(entCfg, stateObj, currentState, "unknown")
-    );
+      if (buzz) this._buzz();
+    });
   }
 
   /* ----- Notification factory / store mutation ----- */
@@ -428,7 +458,7 @@ class HaNotificationCard extends LitElement {
 
   _buildNotification(entCfg, stateObj, currentState, prevState) {
     const friendlyName =
-      entCfg.name || stateObj.attributes.friendly_name || entCfg.entity;
+      entCfg.name || stateObj.attributes?.friendly_name || entCfg.entity;
 
     const message = entCfg.message
       ? interpolate(entCfg.message, {
@@ -441,88 +471,22 @@ class HaNotificationCard extends LitElement {
 
     return {
       id: uid(),
+      rule: entCfg.key,
+      lastChanged: entityLastChanged(stateObj),
       entity: entCfg.entity,
       severity: entCfg.severity,
       message,
       state: currentState,
       previous: prevState,
       timestamp: Date.now(),
-      icon: entCfg.icon || stateObj.attributes.icon || null,
+      icon: entCfg.icon || stateObj.attributes?.icon || null,
       expiry_minutes: this._resolveExpiry(entCfg),
       count: 1,
     };
   }
 
-  _addNotification(n, { buzz = true } = {}) {
-    const merged = [...this._notifications];
-
-    if (this._config.group_repeated) {
-      const existing = merged.find(
-        (m) =>
-          m.entity === n.entity &&
-          m.severity === n.severity &&
-          !this._dismissed[m.id]
-      );
-      if (existing) {
-        existing.message = n.message;
-        existing.state = n.state;
-        existing.previous = n.previous;
-        existing.timestamp = n.timestamp;
-        existing.count = (existing.count || 1) + 1;
-        this._notifications = merged;
-        this._persistNotifications();
-        if (buzz) this._buzz();
-        this.requestUpdate();
-        return;
-      }
-    }
-
-    merged.push(n);
-    this._notifications = this._trimNotifications(merged);
-    this._persistNotifications();
-    if (buzz) this._buzz();
-    this.requestUpdate();
-  }
-
   _buzz() {
     if (this._config.vibrate && navigator.vibrate) navigator.vibrate(100);
-  }
-
-  /**
-   * Clamp to max_stored, dropping dismissed tombstones (oldest first) before
-   * ever discarding an active notification.
-   */
-  _trimNotifications(list) {
-    const max = this._config.max_stored;
-    if (list.length <= max) return list;
-
-    const active = list.filter((n) => !this._dismissed[n.id]);
-    if (active.length >= max) {
-      return active.slice(-max);
-    }
-    const dismissed = list.filter((n) => this._dismissed[n.id]);
-    const keepDismissed = dismissed.slice(-(max - active.length));
-    const keep = new Set([...active, ...keepDismissed]);
-    return list.filter((n) => keep.has(n));
-  }
-
-  _persistNotifications() {
-    this._store.save(this._notifications);
-    this._pruneDismissed();
-  }
-
-  /** Drop dismissed-tombstone ids that no longer reference a stored notification. */
-  _pruneDismissed() {
-    if (!this._store) return;
-    const ids = new Set(this._notifications.map((n) => n.id));
-    let changed = false;
-    for (const id of Object.keys(this._dismissed)) {
-      if (!ids.has(id)) {
-        delete this._dismissed[id];
-        changed = true;
-      }
-    }
-    if (changed) this._store.saveDismissed(this._dismissed);
   }
 
   _isMuted(entity) {
@@ -530,45 +494,28 @@ class HaNotificationCard extends LitElement {
     return until != null && until > Date.now();
   }
 
-  _isInTriggeredState(cfg, current) {
-    return isInTriggeredState(cfg, current);
-  }
-
-  _checkTrigger(cfg, current, prev) {
-    return checkTrigger(cfg, current, prev);
-  }
-
   /* ----- Expiry ----- */
 
   _startExpiryTimer() {
+    this._stopExpiryTimer();
     this._expiryTimer = setInterval(() => this._purgeExpired(), 30000);
   }
 
   _stopExpiryTimer() {
-    if (this._expiryTimer) clearInterval(this._expiryTimer);
+    clearInterval(this._expiryTimer);
+    this._expiryTimer = null;
+  }
+
+  _expired(n) {
+    return n.expiry_minutes > 0 && Date.now() - n.timestamp >= n.expiry_minutes * 60000;
   }
 
   _purgeExpired() {
-    const now = Date.now();
-    let changed = false;
-
-    for (const n of this._notifications) {
-      if (this._dismissed[n.id]) continue;
-      const expiry = n.expiry_minutes || 0;
-      if (expiry > 0 && now - n.timestamp > expiry * 60000) {
-        this._dismissed[n.id] = true;
-        changed = true;
-      }
-    }
-
-    if (changed) {
-      this._store.saveDismissed(this._dismissed);
-      this.requestUpdate();
-    } else if (
-      this._config?.show_timestamp &&
-      this._notifications.some((n) => !this._dismissed[n.id])
-    ) {
-      // Nothing expired, but keep relative timestamps ("5m ago") fresh.
+    if (!this._store) return;
+    const active = this._notifications.filter(n => !this._dismissed[n.id]);
+    if (active.some(n => this._expired(n))) {
+      this._withStore(() => this._markDismissed(this._notifications.filter(n => this._expired(n))));
+    } else if (active.length && (this._config.show_timestamp || this._expandedId)) {
       this.requestUpdate();
     }
   }
@@ -598,63 +545,79 @@ class HaNotificationCard extends LitElement {
   /* ----- Actions ----- */
 
   _dismiss(id) {
-    this._dismissed[id] = true;
-    this._ackState(id);
-    this._store.saveDismissed(this._dismissed);
-    if (this._expandedId === id) this._expandedId = null;
-    this.requestUpdate();
+    this._withStore(() => this._markDismissed(this._notifications.filter(n => n.id === id)));
   }
 
   _dismissAll() {
-    for (const n of this._notifications) {
-      this._dismissed[n.id] = true;
-      this._ackState(n.id);
-    }
-    this._store.saveDismissed(this._dismissed);
-    this._store.saveAcked(this._acked);
+    this._withStore(() => this._markDismissed(this._notifications));
     this._expanded = false;
     this._expandedId = null;
-    this.requestUpdate();
   }
 
-  /**
-   * Record the live entity state + its HA `last_changed` at dismiss time, so
-   * the same still-triggered condition isn't re-notified on reload — but a
-   * later state cycle (which advances `last_changed`) still notifies.
-   */
-  _ackState(id) {
-    const n = this._notifications.find((x) => x.id === id);
-    if (!n) return;
-    const stateObj = this.hass?.states?.[n.entity];
-    this._acked[n.entity] = {
-      state: stateObj ? stateObj.state : n.state,
-      lastChanged: entityLastChanged(stateObj),
-    };
+  _markDismissed(rows) {
+    if (this._legacyDismissals) this._migrateRows();
+    if (!this._acknowledge(rows)) return;
+    // Erase the message and previous state, keeping only the acknowledgement.
+    const remaining = this._notifications.filter(n => !this._dismissed[n.id]);
+    this._notifications = this._store.save(remaining);
     this._store.saveAcked(this._acked);
+    this._clearDismissals();
+  }
+
+  _clearDismissals() {
+    if (this._legacyDismissals) this._store.saveDismissed({});
+    this._legacyDismissals = false;
+    this._dismissed = {};
+  }
+
+  _acknowledge(rows) {
+    // Import old dismissals before deleting their rows. An entity-wide
+    // acknowledgement cannot identify which of several rules was dismissed.
+    if (this._legacyDismissals) {
+      const legacy = this._notifications.filter(n => this._dismissed[n.id]);
+      rows = new Set([...legacy, ...rows]);
+    }
+    let changed = false;
+    for (const n of rows) {
+      const legacy = this._dismissed[n.id];
+      this._dismissed[n.id] = true;
+      if (this._expandedId === n.id) this._expandedId = null;
+      changed = true;
+      // Never acknowledge a later reading or a pending timer for a new cycle.
+      if (!n.rule || (this._acked[n.rule]?.lastChanged || 0) > (n.lastChanged || 0)) continue;
+      const cfg = this._watchers.get(n.rule);
+      const current = this.hass?.states[n.entity]?.state;
+      this._acked[n.rule] = {
+        state: n.state,
+        lastChanged: n.lastChanged || 0,
+        crossing: n.crossing,
+        inBand: isBand(cfg) && isInTriggeredState(cfg, current) &&
+          (Boolean(legacy) || !this._pendingForTimers.has(n.rule)),
+      };
+    }
+    return changed;
   }
 
   _muteEntity(entity, minutes = 60) {
-    this._muted[entity] = Date.now() + minutes * 60000;
-    this._store.saveMuted(this._muted);
-    this.requestUpdate();
+    this._withStore(() => {
+      this._muted[entity] = Date.now() + minutes * 60000;
+      this._store.saveMuted(this._muted);
+    });
   }
 
   _unmuteEntity(entity) {
-    if (this._muted[entity] != null) {
+    this._withStore(() => {
       delete this._muted[entity];
       this._store.saveMuted(this._muted);
-      this.requestUpdate();
-    }
+    });
   }
 
   _toggleExpand() {
     this._expanded = !this._expanded;
-    this.requestUpdate();
   }
 
   _toggleDetail(id) {
     this._expandedId = this._expandedId === id ? null : id;
-    this.requestUpdate();
   }
 
   /* ----- Swipe handling ----- */
@@ -664,34 +627,61 @@ class HaNotificationCard extends LitElement {
    * The synthetic click that follows a touch swipe/long-press is suppressed
    * via _ignoreNextClick.
    */
-  _onRowActivate(e, id) {
-    if (this._ignoreNextClick) {
+  _onRowActivate(id, event) {
+    if (this._ignoreNextClick === id && event.detail !== 0) {
       this._ignoreNextClick = false;
       return;
     }
     this._toggleDetail(id);
   }
 
-  _onRowKeydown(e, id) {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      this._toggleDetail(id);
+  _cancelTouch() {
+    clearTimeout(this._longPressTimer);
+    const row = this._swipeState.row;
+    if (row) {
+      row.style.transform = "";
+      row.style.opacity = "";
     }
+    this._swipeState = {};
+    this._longPressFired = false;
+    this._ignoreNextClick = false;
   }
 
-  _suppressNextClick() {
-    this._ignoreNextClick = true;
+  _suppressNextClick(id) {
+    this._ignoreNextClick = id;
     // Safety net: if no synthetic click arrives, clear the flag so a later
     // genuine click isn't swallowed.
-    setTimeout(() => {
+    clearTimeout(this._clickTimer);
+    this._clickTimer = setTimeout(() => {
       this._ignoreNextClick = false;
     }, 400);
   }
 
+  _cancelAnimations() {
+    for (const [row, timer] of this._animations) {
+      clearTimeout(timer);
+      row.style.transform = row.style.opacity = row.style.transition = "";
+    }
+    this._animations.clear();
+  }
+
+  _finishSwipe(row, id) {
+    row.style.transition = "transform 0.2s ease, opacity 0.2s ease";
+    this._animations.set(row, setTimeout(() => {
+      this._animations.delete(row);
+      row.style.transition = "";
+      if (id) this._dismiss(id);
+    }, 200));
+  }
+
   _onTouchStart(e, id) {
+    this._cancelTouch();
+    if (this._animations.has(e.currentTarget)) return;
+    if (e.touches.length !== 1 || e.target.closest(".notif-dismiss, .detail-btn")) return;
     const touch = e.touches[0];
     this._swipeState = {
       id,
+      row: e.currentTarget,
       startX: touch.clientX,
       startY: touch.clientY,
       currentX: 0,
@@ -708,6 +698,7 @@ class HaNotificationCard extends LitElement {
 
   _onTouchMove(e, id) {
     if (!this._swipeState.id || this._swipeState.id !== id) return;
+    if (e.touches.length !== 1) return this._cancelTouch();
     const touch = e.touches[0];
     const dx = touch.clientX - this._swipeState.startX;
     const dy = touch.clientY - this._swipeState.startY;
@@ -717,15 +708,18 @@ class HaNotificationCard extends LitElement {
     if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
       clearTimeout(this._longPressTimer);
     }
+    if (!this._swipeState.swiping && Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) {
+      return this._cancelTouch();
+    }
     // Only treat predominantly-horizontal movement as a swipe.
     if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
       this._swipeState.swiping = true;
     }
 
     if (this._swipeState.swiping) {
-      e.preventDefault();
+      if (e.cancelable) e.preventDefault();
       this._swipeState.currentX = dx;
-      const el = this.shadowRoot.querySelector(`[data-id="${id}"]`);
+      const el = this._swipeState.row;
       if (el) {
         const opacity = Math.max(0, 1 - Math.abs(dx) / 200);
         el.style.transform = `translateX(${dx}px)`;
@@ -736,31 +730,27 @@ class HaNotificationCard extends LitElement {
 
   _onTouchEnd(e, id) {
     clearTimeout(this._longPressTimer);
-    if (this._longPressFired) this._suppressNextClick();
+    if (this._longPressFired) this._suppressNextClick(id);
     if (!this._swipeState.id || this._swipeState.id !== id) return;
 
     const swiped = this._swipeState.swiping;
-    const el = this.shadowRoot.querySelector(`[data-id="${id}"]`);
+    const el = this._swipeState.row;
 
     if (Math.abs(this._swipeState.currentX) > SWIPE_THRESHOLD) {
-      this._suppressNextClick();
+      this._suppressNextClick(id);
       if (el) {
         const dir = this._swipeState.currentX > 0 ? 1 : -1;
         el.style.transform = `translateX(${dir * 400}px)`;
         el.style.opacity = "0";
-        el.style.transition = "transform 0.2s ease, opacity 0.2s ease";
-        setTimeout(() => this._dismiss(id), 200);
+        this._finishSwipe(el, id);
       } else {
         this._dismiss(id);
       }
     } else if (el) {
-      if (swiped) this._suppressNextClick();
+      if (swiped) this._suppressNextClick(id);
       el.style.transform = "";
       el.style.opacity = "";
-      el.style.transition = "transform 0.2s ease, opacity 0.2s ease";
-      setTimeout(() => {
-        if (el) el.style.transition = "";
-      }, 200);
+      if (swiped) this._finishSwipe(el);
     }
 
     this._swipeState = {};
@@ -769,33 +759,8 @@ class HaNotificationCard extends LitElement {
   /* ----- Visibility ----- */
 
   _setHidden(hidden) {
-    if (hidden) {
-      this.hidden = true;
-      this.style.setProperty("display", "none", "important");
-      this.style.setProperty("margin", "0", "important");
-      this.style.setProperty("padding", "0", "important");
-      // Only hide the direct parent wrapper if it has no other visible card children
-      const parent = this.parentElement;
-      if (parent) {
-        const siblings = [...parent.children].filter(
-          (c) => c !== this && !c.hidden
-        );
-        if (siblings.length === 0) {
-          parent.style.setProperty("display", "none", "important");
-          parent.dataset.hiddenByNotifCard = "1";
-        }
-      }
-    } else {
-      this.hidden = false;
-      this.style.removeProperty("display");
-      this.style.removeProperty("margin");
-      this.style.removeProperty("padding");
-      const parent = this.parentElement;
-      if (parent?.dataset.hiddenByNotifCard) {
-        parent.style.removeProperty("display");
-        delete parent.dataset.hiddenByNotifCard;
-      }
-    }
+    // The dashboard owns its wrapper and may reuse it for a different card.
+    this.toggleAttribute("data-empty", hidden);
   }
 
   /* ----- Render ----- */
@@ -832,7 +797,7 @@ class HaNotificationCard extends LitElement {
                 <div class="header-right">
                   ${this._config.show_clear_all && active.length > 0
                     ? html`
-                        <button
+                        <button type="button"
                           class="clear-all"
                           @click=${this._dismissAll}
                           title="Clear all"
@@ -862,14 +827,14 @@ class HaNotificationCard extends LitElement {
           )}
           ${hasMore && !this._expanded
             ? html`
-                <button class="show-more" @click=${this._toggleExpand}>
+                <button type="button" class="show-more" @click=${this._toggleExpand}>
                   Show ${remaining} more
                 </button>
               `
             : nothing}
           ${this._expanded && hasMore
             ? html`
-                <button class="show-more" @click=${this._toggleExpand}>
+                <button type="button" class="show-more" @click=${this._toggleExpand}>
                   Show less
                 </button>
               `
@@ -893,34 +858,36 @@ class HaNotificationCard extends LitElement {
         data-id="${n.id}"
         @touchstart=${(e) => this._onTouchStart(e, n.id)}
         @touchmove=${(e) => this._onTouchMove(e, n.id)}
+        @touchcancel=${this._cancelTouch}
         @touchend=${(e) => this._onTouchEnd(e, n.id)}
       >
-        <div
-          class="notif-main"
-          role="button"
-          tabindex="0"
-          aria-expanded=${isExpanded ? "true" : "false"}
-          @click=${(e) => this._onRowActivate(e, n.id)}
-          @keydown=${(e) => this._onRowKeydown(e, n.id)}
-        >
-          <div class="notif-icon" style="color: ${color}">
-            <ha-icon icon="${icon}"></ha-icon>
-          </div>
-          <div class="notif-body">
-            <div class="notif-message">${n.message}</div>
-            <div class="notif-meta">
-              ${this._config.show_timestamp
-                ? html`<span class="notif-time"
-                    >${friendlyTimestamp(n.timestamp)}</span
-                  >`
-                : nothing}
-              ${n.count > 1
-                ? html`<span class="notif-count">×${n.count}</span>`
-                : nothing}
-            </div>
-          </div>
+        <div class="notif-row">
           <button
+            class="notif-main"
+            type="button"
+            aria-expanded=${isExpanded ? "true" : "false"}
+            @click=${e => this._onRowActivate(n.id, e)}
+          >
+            <div class="notif-icon" style="color: ${color}">
+              <ha-icon icon="${icon}"></ha-icon>
+            </div>
+            <div class="notif-body">
+              <div class="notif-message">${n.message}</div>
+              <div class="notif-meta">
+                ${this._config.show_timestamp
+                  ? html`<span class="notif-time"
+                      >${friendlyTimestamp(n.timestamp)}</span
+                    >`
+                  : nothing}
+                ${n.count > 1
+                  ? html`<span class="notif-count">×${n.count}</span>`
+                  : nothing}
+              </div>
+            </div>
+          </button>
+          <button type="button"
             class="notif-dismiss"
+            aria-label=${"Dismiss " + n.message}
             @click=${(e) => {
               e.stopPropagation();
               this._dismiss(n.id);
@@ -952,24 +919,6 @@ class HaNotificationCard extends LitElement {
                         <span class="detail-label">Current live</span>
                         <span class="detail-value">${stateObj.state}</span>
                       </div>
-                      ${Object.entries(stateObj.attributes)
-                        .filter(
-                          ([k]) =>
-                            !["friendly_name", "icon", "entity_picture"].includes(k)
-                        )
-                        .slice(0, 8)
-                        .map(
-                          ([k, v]) => html`
-                            <div class="detail-row">
-                              <span class="detail-label">${k}</span>
-                              <span class="detail-value"
-                                >${typeof v === "object"
-                                  ? JSON.stringify(v)
-                                  : v}</span
-                              >
-                            </div>
-                          `
-                        )}
                     `
                   : nothing}
                 <div class="detail-row">
@@ -987,7 +936,7 @@ class HaNotificationCard extends LitElement {
                             this._muted[n.entity]
                           ).toLocaleTimeString()}</span
                         >
-                        <button
+                        <button type="button"
                           class="detail-btn"
                           @click=${(e) => {
                             e.stopPropagation();
@@ -998,7 +947,7 @@ class HaNotificationCard extends LitElement {
                         </button>
                       `
                     : html`
-                        <button
+                        <button type="button"
                           class="detail-btn"
                           @click=${(e) => {
                             e.stopPropagation();
@@ -1007,7 +956,7 @@ class HaNotificationCard extends LitElement {
                         >
                           Mute 1h
                         </button>
-                        <button
+                        <button type="button"
                           class="detail-btn"
                           @click=${(e) => {
                             e.stopPropagation();
@@ -1032,6 +981,8 @@ class HaNotificationCard extends LitElement {
       :host {
         display: block;
       }
+
+      :host([data-empty]) { display: none !important; }
 
       ha-card {
         background: var(--ha-card-background, var(--card-background-color));
@@ -1119,14 +1070,25 @@ class HaNotificationCard extends LitElement {
         padding: 12px 0;
         touch-action: pan-y;
         user-select: none;
-        will-change: transform, opacity;
       }
 
       .notification:last-child {
         border-bottom: none;
       }
 
+      .notif-row {
+        display: flex;
+        align-items: flex-start;
+      }
+
       .notif-main {
+        flex: 1;
+        min-width: 0;
+        background: none;
+        border: 0;
+        padding: 0;
+        font: inherit;
+        text-align: start;
         display: flex;
         align-items: flex-start;
         gap: 12px;
@@ -1189,6 +1151,10 @@ class HaNotificationCard extends LitElement {
         }
       }
 
+      @media (prefers-reduced-motion: reduce) {
+        .severity-critical { animation: none; }
+      }
+
       .notif-body {
         flex: 1;
         min-width: 0;
@@ -1235,6 +1201,7 @@ class HaNotificationCard extends LitElement {
         --mdc-icon-size: 18px;
       }
 
+      .notification:focus-within .notif-dismiss,
       .notification:hover .notif-dismiss {
         opacity: 1;
       }
@@ -1334,7 +1301,6 @@ class HaNotificationCard extends LitElement {
 class HaNotificationCardEditor extends LitElement {
   static get properties() {
     return {
-      hass: { type: Object },
       _config: { type: Object, state: true },
     };
   }
@@ -1351,6 +1317,18 @@ class HaNotificationCardEditor extends LitElement {
         composed: true,
       })
     );
+  }
+
+  _commitNumber(input, field, index) {
+    const config = index == null ? this._config : this._config.entities[index];
+    const defaults = { max_stored: 100, visible_count: 4, expiry_minutes: 0 };
+    if (!input.validity.valid || (index == null && !input.value)) {
+      input.value = config[field] ?? (index == null ? defaults[field] : "");
+      return;
+    }
+    const value = input.value === "" ? null : input.valueAsNumber;
+    if (index == null) this._updateField(field, value);
+    else this._updateEntity(index, field, value);
   }
 
   _updateField(field, value) {
@@ -1393,7 +1371,7 @@ class HaNotificationCardEditor extends LitElement {
       <div class="editor">
         <div class="field">
           <label>Title</label>
-          <input
+          <input aria-label="Title"
             type="text"
             .value=${this._config.title || ""}
             @input=${(e) => this._updateField("title", e.target.value)}
@@ -1402,33 +1380,35 @@ class HaNotificationCardEditor extends LitElement {
 
         <div class="field">
           <label>Card ID (for storage isolation)</label>
-          <input
+          <input aria-label="Card ID (for storage isolation)"
             type="text"
             .value=${this._config.card_id || "default"}
-            @input=${(e) => this._updateField("card_id", e.target.value)}
+            @change=${(e) => {
+              const id = e.target.value.trim() || "default";
+              e.target.value = id;
+              this._updateField("card_id", id);
+            }}
           />
         </div>
 
         <div class="row">
           <div class="field half">
             <label>Visible count</label>
-            <input
+            <input aria-label="Visible count"
               type="number"
               min="1"
               max="50"
               .value=${this._config.visible_count ?? 4}
-              @input=${(e) =>
-                this._updateField("visible_count", Number(e.target.value))}
+              @change=${e => this._commitNumber(e.target, "visible_count")}
             />
           </div>
           <div class="field half">
             <label>Auto-expiry (min, 0=off)</label>
-            <input
+            <input aria-label="Auto-expiry (min, 0=off)"
               type="number"
               min="0"
               .value=${this._config.expiry_minutes ?? 0}
-              @input=${(e) =>
-                this._updateField("expiry_minutes", Number(e.target.value))}
+              @change=${e => this._commitNumber(e.target, "expiry_minutes")}
             />
           </div>
         </div>
@@ -1436,7 +1416,7 @@ class HaNotificationCardEditor extends LitElement {
         <div class="row">
           <div class="field half">
             <label>Sort by</label>
-            <select
+            <select aria-label="Sort by"
               @change=${(e) => this._updateField("sort_by", e.target.value)}
             >
               ${[
@@ -1446,7 +1426,7 @@ class HaNotificationCardEditor extends LitElement {
               ].map(
                 ([v, label]) => html`<option
                   value="${v}"
-                  ?selected=${(this._config.sort_by || "newest") === v}
+                  .selected=${(this._config.sort_by || "newest") === v}
                 >
                   ${label}
                 </option>`
@@ -1455,13 +1435,12 @@ class HaNotificationCardEditor extends LitElement {
           </div>
           <div class="field half">
             <label>Max stored</label>
-            <input
+            <input aria-label="Max stored"
               type="number"
               min="10"
               max="500"
               .value=${this._config.max_stored ?? 100}
-              @input=${(e) =>
-                this._updateField("max_stored", Number(e.target.value))}
+              @change=${e => this._commitNumber(e.target, "max_stored")}
             />
           </div>
         </div>
@@ -1475,6 +1454,7 @@ class HaNotificationCardEditor extends LitElement {
             ["show_timestamp", "Show timestamps", true],
             ["show_empty", "Show empty state", true],
             ["group_repeated", "Group repeated", true],
+            ["keep_on_change", "Keep alerts after recovery", true],
             ["vibrate", "Vibrate on new", false],
           ].map(
             ([field, label, defaultVal]) => html`
@@ -1488,6 +1468,13 @@ class HaNotificationCardEditor extends LitElement {
               </label>
             `
           )}
+        </div>
+
+        <div class="field">
+          <label>Empty message</label>
+          <input aria-label="Empty message" type="text" .value=${this._config.empty_text ?? ""}
+            placeholder="No notifications"
+            @input=${e => this._updateField("empty_text", e.target.value)} />
         </div>
 
         <div class="section-title">Entities</div>
@@ -1506,7 +1493,8 @@ class HaNotificationCardEditor extends LitElement {
                   />
                   Enabled
                 </label>
-                <button
+                <button type="button"
+                  aria-label=${"Remove watcher " + (i + 1)}
                   class="remove-btn"
                   @click=${() => this._removeEntity(i)}
                 >
@@ -1516,7 +1504,7 @@ class HaNotificationCardEditor extends LitElement {
 
               <div class="field">
                 <label>Entity</label>
-                <input
+                <input aria-label="Entity"
                   type="text"
                   .value=${ent.entity || ""}
                   @input=${(e) =>
@@ -1528,7 +1516,7 @@ class HaNotificationCardEditor extends LitElement {
               <div class="row">
                 <div class="field half">
                   <label>Trigger</label>
-                  <select
+                  <select aria-label="Trigger"
                     @change=${(e) =>
                       this._updateEntity(i, "trigger", e.target.value)}
                   >
@@ -1536,7 +1524,7 @@ class HaNotificationCardEditor extends LitElement {
                       (t) =>
                         html`<option
                           value="${t.value}"
-                          ?selected=${(ent.trigger || "any") === t.value}
+                          .selected=${(ent.trigger || "any") === t.value}
                         >
                           ${t.label}
                         </option>`
@@ -1545,7 +1533,7 @@ class HaNotificationCardEditor extends LitElement {
                 </div>
                 <div class="field half">
                   <label>Severity</label>
-                  <select
+                  <select aria-label="Severity"
                     @change=${(e) =>
                       this._updateEntity(i, "severity", e.target.value)}
                   >
@@ -1553,7 +1541,7 @@ class HaNotificationCardEditor extends LitElement {
                       (s) =>
                         html`<option
                           value="${s.value}"
-                          ?selected=${(ent.severity || "info") === s.value}
+                          .selected=${(ent.severity || "info") === s.value}
                         >
                           ${s.label}
                         </option>`
@@ -1566,9 +1554,9 @@ class HaNotificationCardEditor extends LitElement {
                 ? html`
                     <div class="field">
                       <label>Target state</label>
-                      <input
+                      <input aria-label="Target state"
                         type="text"
-                        .value=${ent.state || ""}
+                        .value=${ent.state ?? ""}
                         @input=${(e) =>
                           this._updateEntity(i, "state", e.target.value)}
                       />
@@ -1579,15 +1567,11 @@ class HaNotificationCardEditor extends LitElement {
                 ? html`
                     <div class="field">
                       <label>Threshold</label>
-                      <input
+                      <input aria-label="Threshold"
                         type="number"
+                        step="any"
                         .value=${ent.threshold ?? ""}
-                        @input=${(e) =>
-                          this._updateEntity(
-                            i,
-                            "threshold",
-                            e.target.value ? Number(e.target.value) : null
-                          )}
+                        @change=${e => this._commitNumber(e.target, "threshold", i)}
                       />
                     </div>
                   `
@@ -1600,6 +1584,7 @@ class HaNotificationCardEditor extends LitElement {
                 >
                 <input
                   type="text"
+                  aria-label="Message template"
                   .value=${ent.message || ""}
                   @input=${(e) =>
                     this._updateEntity(i, "message", e.target.value)}
@@ -1607,8 +1592,18 @@ class HaNotificationCardEditor extends LitElement {
                 />
               </div>
 
-              ${ent.trigger !== "any"
+              ${ent.trigger && ent.trigger !== "any"
                 ? html`
+                    <div class="field">
+                      <label>When the condition ends</label>
+                      <select aria-label="When the condition ends"
+                        @change=${e => this._updateEntity(i, "keep_on_change",
+                          e.target.value === "inherit" ? null : e.target.value === "keep")}>
+                        <option value="inherit" .selected=${ent.keep_on_change == null}>Use card setting</option>
+                        <option value="keep" .selected=${ent.keep_on_change === true}>Keep alert</option>
+                        <option value="clear" .selected=${ent.keep_on_change === false}>Clear alert</option>
+                      </select>
+                    </div>
                     <div class="field">
                       <label
                         >For duration
@@ -1619,6 +1614,7 @@ class HaNotificationCardEditor extends LitElement {
                       >
                       <input
                         type="text"
+                        aria-label="For duration"
                         .value=${ent.for || ""}
                         @input=${(e) =>
                           this._updateEntity(
@@ -1635,7 +1631,7 @@ class HaNotificationCardEditor extends LitElement {
               <div class="row">
                 <div class="field half">
                   <label>Icon (optional)</label>
-                  <input
+                  <input aria-label="Icon (optional)"
                     type="text"
                     .value=${ent.icon || ""}
                     @input=${(e) =>
@@ -1645,23 +1641,18 @@ class HaNotificationCardEditor extends LitElement {
                 </div>
                 <div class="field half">
                   <label>Expiry min (0=global)</label>
-                  <input
+                  <input aria-label="Expiry min (0=global)"
                     type="number"
                     min="0"
                     .value=${ent.expiry_minutes ?? ""}
-                    @input=${(e) =>
-                      this._updateEntity(
-                        i,
-                        "expiry_minutes",
-                        e.target.value ? Number(e.target.value) : null
-                      )}
+                    @change=${e => this._commitNumber(e.target, "expiry_minutes", i)}
                   />
                 </div>
               </div>
 
               <div class="field">
                 <label>Custom name (optional)</label>
-                <input
+                <input aria-label="Custom name (optional)"
                   type="text"
                   .value=${ent.name || ""}
                   @input=${(e) =>
@@ -1673,7 +1664,7 @@ class HaNotificationCardEditor extends LitElement {
           `
         )}
 
-        <button class="add-btn" @click=${this._addEntity}>
+        <button type="button" class="add-btn" @click=${this._addEntity}>
           + Add entity
         </button>
       </div>

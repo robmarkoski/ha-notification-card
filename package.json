@@ -1,14 +1,14 @@
 {
   "name": "ha-notification-card",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Entity-driven notification center card for Home Assistant",
   "type": "module",
   "main": "dist/ha-notification-card.js",
   "scripts": {
     "build": "rollup -c",
     "dev": "rollup -c -w",
-    "test": "vitest run",
-    "test:watch": "vitest"
+    "test": "vitest run --dir test",
+    "test:watch": "vitest --dir test"
   },
   "keywords": [
     "home-assistant",
@@ -23,8 +23,9 @@
   },
   "devDependencies": {
     "@rollup/plugin-node-resolve": "^16.0.0",
-    "@rollup/plugin-terser": "^0.4.4",
+    "@rollup/plugin-terser": "^1.1.0",
+    "jsdom": "^31.3.0",
     "rollup": "^4.28.0",
-    "vitest": "^2.1.8"
+    "vitest": "^5.1.2"
   }
 }

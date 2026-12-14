@@ -36,6 +36,29 @@ describe("NotificationStore sync", () => {
     expect(s.loadAcked()).toEqual({ "light.x": "on" });
   });
 
+  it("ignores malformed storage and wrong JSON shapes", () => {
+    const s = new NotificationStore("broken");
+    localStorage.setItem(s._key, JSON.stringify([null, {}, { id: "a" }]));
+    localStorage.setItem(s._key + "-acked", "[]");
+    localStorage.setItem(s._key + "-muted", "null");
+    localStorage.setItem(s._key + "-dismissed", "{");
+    expect(s.load()).toEqual([{ id: "a" }]);
+    expect(s.loadAcked()).toEqual({});
+    expect(s.loadMuted()).toEqual({});
+    expect(s.loadDismissed()).toEqual({});
+  });
+
+  it("preserves the in-memory feed when the browser blocks storage", () => {
+    const s = new NotificationStore("blocked");
+    const announce = vi.spyOn(s, "_announce");
+    localStorage.setItem = () => { throw new Error("blocked"); };
+    s.save([{ id: "a" }, { id: "b" }]);
+    s.saveDismissed({ a: true });
+    expect(s.load()).toEqual([{ id: "a" }, { id: "b" }]);
+    expect(s.loadDismissed()).toEqual({ a: true });
+    expect(announce).not.toHaveBeenCalled();
+  });
+
   it("notifies a peer store (same card_id) when one writes", async () => {
     const a = new NotificationStore("shared");
     const b = new NotificationStore("shared");
@@ -44,7 +67,7 @@ describe("NotificationStore sync", () => {
     b.connect(onB);
 
     a.saveDismissed({ n1: true });
-    await tick();
+    await vi.waitFor(() => expect(onB).toHaveBeenCalled());
 
     // B was told to reload, and sees A's write in shared storage.
     expect(onB).toHaveBeenCalled();
@@ -95,4 +118,32 @@ describe("NotificationStore sync", () => {
     a.disconnect();
     b.disconnect();
   });
+});
+
+it("handles lock denial without retrying a failed transaction", async () => {
+  const store = new NotificationStore("locks");
+  const change = vi.fn();
+  try {
+    vi.stubGlobal("navigator", { locks: { request: () => Promise.reject(new Error("denied")) } });
+    await store.update(change);
+    vi.stubGlobal("navigator", { get locks() { throw new Error("blocked"); } });
+    await store.update(change);
+    vi.stubGlobal("navigator", { locks: { request: async (_, fn) => fn() } });
+    await expect(store.update(() => { change(); throw new Error("failed"); })).rejects.toThrow("failed");
+    expect(change).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("keeps active rows ahead of dismissed rows under storage pressure", () => {
+  const store = new NotificationStore("quota");
+  const write = localStorage.setItem;
+  localStorage.setItem = (key, value) => {
+    if (JSON.parse(value).length > 1) throw new Error("quota");
+    write(key, value);
+  };
+  const saved = store.save([{ id: "active" }, { id: "old" }], { old: true });
+  expect(store.load()).toEqual([{ id: "active" }]);
+  expect(saved).toEqual(store.load());
 });
